@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WizardNet ⚡ La Red del Mundo Mágico</title>
+
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getDatabase, ref, push, onValue, update, get } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+  // ============================================================
+  // 🔧 CONFIGURACIÓN FIREBASE — reemplaza con tus credenciales
+  // ============================================================
+  const firebaseConfig = {
+    apiKey: "AIzaSyBKHdJ5Og847JLjz8B2NpX6rkVp_Peh5LA",
+    authDomain: "wizardnet-clase.firebaseapp.com",
+    databaseURL: "https://wizardnet-clase-default-rtdb.firebaseio.com",
+    projectId: "wizardnet-clase",
+    storageBucket: "wizardnet-clase.firebasestorage.app",
+    messagingSenderId: "596556722346",
+    appId: "1:596556722346:web:1503825bc14f1b4fde60d3",
+    measurementId: "G-WLVYNPSEKV"
+  };
+  // ============================================================
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+
+  // ── Estado local del usuario ──────────────────────────────
+  let currentUser = null;
+  let replyingTo = null;
+  let activeTab = 'feed';
+
+  // ── Paleta de roles ───────────────────────────────────────
+  const ROLES = {
+    politico: { label: "Político Mago", color: "#e91e8c", emoji: "🧙‍♂️", badge: "POL" },
+    muggle:   { label: "Rep. Muggle",   color: "#ff8c42", emoji: "📋", badge: "MUG" },
+    influencer:{ label: "Influencer Mágico", color: "#4caf82", emoji: "✨", badge: "INF" },
+    usuario:  { label: "Usuario",        color: "#f0c040", emoji: "🧑", badge: "USR" }
+  };
+
+  const BANDOS = {
+    pro:     { label: "⚡ Pro-Regulación",   color: "#4fc3f7", bg: "rgba(79,195,247,0.15)" },
+    anti:    { label: "🔥 Anti-Regulación",  color: "#ef5350", bg: "rgba(239,83,80,0.15)" },
+    indeciso:{ label: "🌀 Indeciso/a",       color: "#ab47bc", bg: "rgba(171,71,188,0.15)" }
+  };
+
+  // ── Helpers ───────────────────────────────────────────────
+  function ts() { return Date.now(); }
+  function fmtTime(ts) {
+    const d = new Date(ts);
+    return d.toLocaleTimeString('es-CO', { hour:'2-digit', minute:'2-digit' });
+  }
+  function escHTML(s) {
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  // ── Login ─────────────────────────────────────────────────
+  window.doLogin = function() {
+    const name = document.getElementById('inp-name').value.trim();
+    const role = document.getElementById('inp-role').value;
+    const bando = document.getElementById('inp-bando').value;
+    if (!name || !role || !bando) { shake('login-box'); return; }
+    currentUser = { name, role, bando };
+    document.getElementById('login-screen').style.display = 'none';
+    document.getElementById('app').style.display = 'flex';
+    document.getElementById('user-label').textContent = `${ROLES[role].emoji} ${name}`;
+    document.getElementById('user-bando-badge').textContent = BANDOS[bando].label;
+    document.getElementById('user-bando-badge').style.color = BANDOS[bando].color;
+    startListening();
+    updateScoreboard();
+  };
+
+  function shake(id) {
+    const el = document.getElementById(id);
+    el.classList.add('shake');
+    setTimeout(() => el.classList.remove('shake'), 500);
+  }
+
+  // ── Publicar ──────────────────────────────────────────────
+  window.submitPost = function() {
+    const txt = document.getElementById('post-input').value.trim();
+    if (!txt || !currentUser) return;
+    const post = {
+      text: txt,
+      author: currentUser.name,
+      role: currentUser.role,
+      bando: currentUser.bando,
+      ts: ts(),
+      likes: {},
+      retweets: 0,
+      retweetedBy: {}
+    };
+    if (replyingTo) {
+      post.replyTo = replyingTo;
+      push(ref(db, `posts/${replyingTo}/replies`), post);
+      replyingTo = null;
+      document.getElementById('reply-banner').style.display = 'none';
+    } else {
+      push(ref(db, 'posts'), post);
+    }
+    document.getElementById('post-input').value = '';
+    document.getElementById('char-count').textContent = '280';
+    updateScoreboard();
+  };
+
+  // ── Like ──────────────────────────────────────────────────
+  window.toggleLike = function(postId, isReply, parentId) {
+    if (!currentUser) return;
+    const key = currentUser.name.replace(/[^a-zA-Z0-9]/g, '_');
+    const path = isReply
+      ? `posts/${parentId}/replies/${postId}/likes/${key}`
+      : `posts/${postId}/likes/${key}`;
+    const likeRef = ref(db, path);
+    get(likeRef).then(snap => {
+      if (snap.exists()) {
+        update(ref(db, isReply ? `posts/${parentId}/replies/${postId}` : `posts/${postId}`),
+          { [`likes/${key}`]: null });
+      } else {
+        update(ref(db, isReply ? `posts/${parentId}/replies/${postId}` : `posts/${postId}`),
+          { [`likes/${key}`]: currentUser.role });
+      }
+    });
+    setTimeout(updateScoreboard, 500);
+  };
+
+  // ── Retweet ───────────────────────────────────────────────
+  window.doRetweet = function(postId) {
+    if (!currentUser) return;
+    const key = currentUser.name.replace(/[^a-zA-Z0-9]/g, '_');
+    const postRef = ref(db, `posts/${postId}`);
+    get(postRef).then(snap => {
+      if (!snap.exists()) return;
+      const data = snap.val();
+      const retweetedBy = data.retweetedBy || {};
+      if (retweetedBy[key]) return; // ya retwitteó
+      update(postRef, {
+        retweets: (data.retweets || 0) + 1,
+        [`retweetedBy/${key}`]: currentUser.role
+      });
+    });
+  };
+
+  // ── Reply setup ───────────────────────────────────────────
+  window.startReply = function(postId, authorName) {
+    replyingTo = postId;
+    document.getElementById('reply-banner').style.display = 'flex';
+    document.getElementById('reply-target').textContent = `@${authorName}`;
+    document.getElementById('post-input').focus();
+  };
+  window.cancelReply = function() {
+    replyingTo = null;
+    document.getElementById('reply-banner').style.display = 'none';
+  };
+
+  // ── Render post ───────────────────────────────────────────
+  function renderPost(id, data, isReply = false, parentId = null) {
+    const role = ROLES[data.role] || ROLES.usuario;
+    const bando = BANDOS[data.bando] || BANDOS.indeciso;
+    const likes = data.likes || {};
+    const likeCount = Object.keys(likes).length;
+    const myKey = currentUser ? currentUser.name.replace(/[^a-zA-Z0-9]/g, '_') : '';
+    const liked = myKey && likes[myKey];
+    const retweets = data.retweets || 0;
+    const alreadyRt = myKey && (data.retweetedBy || {})[myKey];
+
+    // Minibadges de likes por rol
+    const likeBadges = ['politico','muggle','influencer','usuario'].map(r => {
+      const count = Object.values(likes).filter(v => v === r).length;
+      if (!count) return '';
+      return `<span class="like-badge" style="background:${ROLES[r].color}22;color:${ROLES[r].color};border:1px solid ${ROLES[r].color}44">${ROLES[r].emoji}${count}</span>`;
+    }).join('');
+
+    const replies = data.replies || {};
+    const replyHTML = Object.entries(replies).map(([rid, rd]) => renderPost(rid, rd, true, id)).join('');
+    const replyCount = Object.keys(replies).length;
+
+    return `
+    <article class="post ${isReply ? 'reply-post' : ''}" data-bando="${data.bando}" id="post-${id}"
+      style="border-left: 3px solid ${bando.color}; background: ${bando.bg}">
+      <div class="post-header">
+        <div class="post-avatar" style="background:${role.color}">${role.emoji}</div>
+        <div class="post-meta">
+          <span class="post-author">${escHTML(data.author)}</span>
+          <span class="post-role-badge" style="background:${role.color}22;color:${role.color};border:1px solid ${role.color}55">${role.label}</span>
+          <span class="post-bando-badge" style="color:${bando.color}">${bando.label}</span>
+        </div>
+        <span class="post-time">${fmtTime(data.ts)}</span>
+      </div>
+      <div class="post-text">${escHTML(data.text)}</div>
+      <div class="post-actions">
+        <button class="action-btn like-btn ${liked ? 'liked' : ''}"
+          onclick="toggleLike('${id}', ${isReply}, '${parentId || id}')">
+          <span class="action-icon">❤️</span>
+          <span class="action-count">${likeCount}</span>
+        </button>
+        ${likeBadges ? `<div class="like-badges">${likeBadges}</div>` : ''}
+        <button class="action-btn rt-btn ${alreadyRt ? 'retweeted' : ''}"
+          onclick="doRetweet('${id}')" ${isReply ? 'disabled' : ''}>
+          <span class="action-icon">🔁</span>
+          <span class="action-count">${retweets}</span>
+        </button>
+        ${!isReply ? `<button class="action-btn reply-btn" onclick="startReply('${id}', '${escHTML(data.author)}')">
+          <span class="action-icon">💬</span>
+          <span class="action-count">${replyCount}</span>
+        </button>` : ''}
+      </div>
+      ${replyHTML ? `<div class="replies-container">${replyHTML}</div>` : ''}
+    </article>`;
+  }
+
+  // ── Scoreboard ────────────────────────────────────────────
+  function updateScoreboard() {
+    get(ref(db, 'posts')).then(snap => {
+      const posts = snap.val() || {};
+      const scores = { pro: 0, anti: 0, indeciso: 0 };
+      Object.values(posts).forEach(p => {
+        const likes = Object.keys(p.likes || {}).length;
+        const rts = p.retweets || 0;
+        if (p.bando && scores[p.bando] !== undefined) {
+          scores[p.bando] += likes + rts * 2;
+        }
+        Object.values(p.replies || {}).forEach(r => {
+          const rl = Object.keys(r.likes || {}).length;
+          if (r.bando && scores[r.bando] !== undefined) scores[r.bando] += rl;
+        });
+      });
+      const total = Math.max(1, Object.values(scores).reduce((a,b)=>a+b,0));
+      Object.entries(scores).forEach(([bando, score]) => {
+        const pct = Math.round(score / total * 100);
+        const bar = document.getElementById(`bar-${bando}`);
+        const lbl = document.getElementById(`score-${bando}`);
+        if (bar) bar.style.width = pct + '%';
+        if (lbl) lbl.textContent = `${score} pts (${pct}%)`;
+      });
+    });
+  }
+
+  // ── Feed listener ─────────────────────────────────────────
+  function startListening() {
+    onValue(ref(db, 'posts'), snap => {
+      const posts = snap.val() || {};
+      const sorted = Object.entries(posts).sort((a,b) => b[1].ts - a[1].ts);
+      const feed = document.getElementById('feed');
+      if (!feed) return;
+      feed.innerHTML = sorted.length
+        ? sorted.map(([id, data]) => renderPost(id, data)).join('')
+        : '<div class="empty-feed">✨ El Mundo Mágico está en silencio... sé el primero en publicar</div>';
+      updateScoreboard();
+    });
+  }
+
+  // ── Char counter ──────────────────────────────────────────
+  window.updateCharCount = function() {
+    const len = document.getElementById('post-input').value.length;
+    const el = document.getElementById('char-count');
+    el.textContent = 280 - len;
+    el.style.color = len > 260 ? '#ef5350' : len > 240 ? '#ff8c42' : '#888';
+  };
+
+  // ── Tab switching ─────────────────────────────────────────
+  window.switchTab = function(tab) {
+    activeTab = tab;
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelector(`[data-tab="${tab}"]`).classList.add('active');
+    document.getElementById('feed').style.display = tab === 'feed' ? 'block' : 'none';
+    document.getElementById('scoreboard-panel').style.display = tab === 'score' ? 'block' : 'none';
+    if (tab === 'score') updateScoreboard();
+  };
+
+  // ── Enter para publicar ───────────────────────────────────
+  window.handlePostKey = function(e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submitPost();
+  };
+</script>
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=MedievalSharp&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IM+Fell+English:ital@0;1&family=Cinzel:wght@400;600;900&family=Nunito:wght@400;600;700&display=swap');
+
+:root {
+  --bg-deep: #0d0b1e;
+  --bg-card: #14102e;
+  --bg-elevated: #1c1840;
+  --gold: #f0c040;
+  --gold-light: #ffd54f;
+  --purple: #6a4dbd;
+  --purple-light: #9c7fe0;
+  --star: #e8e0ff;
+  --text: #e8e0ff;
+  --text-muted: #9088bb;
+  --pro: #4fc3f7;
+  --anti: #ef5350;
+  --indeciso: #ab47bc;
+  --border: rgba(240,192,64,0.2);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: var(--bg-deep);
+  color: var(--text);
+  font-family: 'Nunito', sans-serif;
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* Stars background */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: 
+    radial-gradient(ellipse at 20% 50%, rgba(106,77,189,0.15) 0%, transparent 50%),
+    radial-gradient(ellipse at 80% 20%, rgba(79,195,247,0.08) 0%, transparent 40%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='400'%3E%3Ccircle cx='50' cy='80' r='1' fill='white' opacity='0.6'/%3E%3Ccircle cx='120' cy='30' r='0.8' fill='white' opacity='0.4'/%3E%3Ccircle cx='200' cy='150' r='1.2' fill='white' opacity='0.7'/%3E%3Ccircle cx='300' cy='60' r='0.7' fill='white' opacity='0.5'/%3E%3Ccircle cx='350' cy='200' r='1' fill='white' opacity='0.6'/%3E%3Ccircle cx='80' cy='250' r='0.9' fill='white' opacity='0.4'/%3E%3Ccircle cx='170' cy='320' r='1.1' fill='white' opacity='0.6'/%3E%3Ccircle cx='260' cy='280' r='0.8' fill='white' opacity='0.5'/%3E%3Ccircle cx='380' cy='350' r='1.3' fill='white' opacity='0.7'/%3E%3Ccircle cx='30' cy='370' r='0.9' fill='white' opacity='0.5'/%3E%3C/svg%3E") repeat;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* ── LOGIN SCREEN ─────────────────────────────────────────── */
+#login-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  background: radial-gradient(ellipse at center, rgba(106,77,189,0.3) 0%, var(--bg-deep) 70%);
+}
+
+#login-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 2.5rem;
+  width: 90%;
+  max-width: 420px;
+  box-shadow: 0 0 60px rgba(240,192,64,0.15), 0 0 120px rgba(106,77,189,0.1);
+  position: relative;
+  overflow: hidden;
+}
+
+#login-box::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--purple), var(--gold), var(--purple));
+}
+
+.login-logo {
+  text-align: center;
+  margin-bottom: 1.5rem;
+}
+.login-logo h1 {
+  font-family: 'Cinzel', serif;
+  font-size: 2.2rem;
+  font-weight: 900;
+  background: linear-gradient(135deg, var(--gold), #fff5cc, var(--gold-light));
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  text-shadow: none;
+  letter-spacing: 2px;
+}
+.login-logo .subtitle {
+  font-family: 'IM Fell English', serif;
+  color: var(--text-muted);
+  font-style: italic;
+  font-size: 0.95rem;
+  margin-top: 0.25rem;
+}
+.login-logo .lightning {
+  font-size: 3rem;
+  display: block;
+  margin-bottom: 0.5rem;
+  filter: drop-shadow(0 0 12px #f0c040);
+}
+
+.login-field { margin-bottom: 1rem; }
+.login-field label {
+  display: block;
+  font-family: 'Cinzel', serif;
+  font-size: 0.75rem;
+  letter-spacing: 1px;
+  color: var(--gold);
+  margin-bottom: 0.4rem;
+}
+.login-field input,
+.login-field select {
+  width: 100%;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem 1rem;
+  color: var(--text);
+  font-family: 'Nunito', sans-serif;
+  font-size: 0.95rem;
+  outline: none;
+  transition: border-color 0.2s;
+}
+.login-field input:focus,
+.login-field select:focus { border-color: var(--gold); }
+.login-field select option { background: var(--bg-card); }
+
+.login-btn {
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.8rem;
+  background: linear-gradient(135deg, var(--purple), #8860d0);
+  border: 1px solid rgba(240,192,64,0.4);
+  border-radius: 8px;
+  color: var(--gold);
+  font-family: 'Cinzel', serif;
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.login-btn:hover {
+  background: linear-gradient(135deg, #8860d0, var(--purple));
+  box-shadow: 0 0 20px rgba(240,192,64,0.3);
+  transform: translateY(-1px);
+}
+
+@keyframes shake {
+  0%,100%{transform:translateX(0)}
+  25%{transform:translateX(-8px)}
+  75%{transform:translateX(8px)}
+}
+.shake { animation: shake 0.4s ease; }
+
+/* ── APP LAYOUT ───────────────────────────────────────────── */
+#app {
+  display: none;
+  flex-direction: column;
+  min-height: 100vh;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 0 0 80px;
+  position: relative;
+  z-index: 1;
+}
+
+/* ── HEADER ───────────────────────────────────────────────── */
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: rgba(13,11,30,0.95);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.header-logo {
+  font-family: 'Cinzel', serif;
+  font-weight: 900;
+  font-size: 1.3rem;
+  background: linear-gradient(135deg, var(--gold), #fff5cc);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  letter-spacing: 1px;
+}
+.header-lightning { font-size: 1.4rem; filter: drop-shadow(0 0 6px #f0c040); }
+.user-info {
+  margin-left: auto;
+  text-align: right;
+}
+#user-label {
+  display: block;
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+#user-bando-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+/* ── TABS ─────────────────────────────────────────────────── */
+.tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  background: rgba(13,11,30,0.8);
+  position: sticky;
+  top: 57px;
+  z-index: 99;
+}
+.tab-btn {
+  flex: 1;
+  padding: 0.75rem;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-family: 'Cinzel', serif;
+  font-size: 0.75rem;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.tab-btn.active {
+  color: var(--gold);
+  border-bottom-color: var(--gold);
+}
+.tab-btn:hover { color: var(--text); }
+
+/* ── COMPOSE ──────────────────────────────────────────────── */
+.compose-area {
+  padding: 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card);
+}
+#reply-banner {
+  display: none;
+  align-items: center;
+  gap: 0.5rem;
+  background: rgba(240,192,64,0.08);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.75rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+#reply-target { color: var(--gold); font-weight: 700; }
+#cancel-reply {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+.compose-inner {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+}
+textarea#post-input {
+  flex: 1;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem;
+  color: var(--text);
+  font-family: 'Nunito', sans-serif;
+  font-size: 0.95rem;
+  resize: none;
+  outline: none;
+  min-height: 70px;
+  transition: border-color 0.2s;
+}
+textarea#post-input:focus { border-color: var(--purple-light); }
+textarea#post-input::placeholder { color: var(--text-muted); }
+.compose-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+#char-count {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.post-btn {
+  padding: 0.5rem 1.2rem;
+  background: linear-gradient(135deg, var(--purple), #8860d0);
+  border: 1px solid rgba(240,192,64,0.3);
+  border-radius: 20px;
+  color: var(--gold);
+  font-family: 'Cinzel', serif;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.post-btn:hover {
+  box-shadow: 0 0 14px rgba(240,192,64,0.25);
+  transform: translateY(-1px);
+}
+
+/* ── FEED ─────────────────────────────────────────────────── */
+#feed { padding: 0.5rem 0; }
+
+.empty-feed {
+  text-align: center;
+  padding: 3rem 1rem;
+  color: var(--text-muted);
+  font-family: 'IM Fell English', serif;
+  font-style: italic;
+  font-size: 1rem;
+}
+
+article.post {
+  padding: 1rem 1rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.15s;
+}
+article.post:hover { background: rgba(255,255,255,0.02); }
+
+article.reply-post {
+  margin-left: 1.5rem;
+  padding-left: 0.75rem;
+  border-left-width: 2px !important;
+  font-size: 0.9em;
+}
+
+.post-header {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.5rem;
+  flex-wrap: wrap;
+}
+.post-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.1rem;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+.post-author {
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+.post-role-badge, .post-bando-badge {
+  font-size: 0.68rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+.post-time {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.post-text {
+  font-size: 0.95rem;
+  line-height: 1.5;
+  margin-bottom: 0.6rem;
+  word-break: break-word;
+}
+
+.post-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.action-btn {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 20px;
+  padding: 0.3rem 0.6rem;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.action-btn:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+.action-btn.liked { color: #ef5350; }
+.action-btn.retweeted { color: #4caf82; }
+.action-btn:disabled { opacity: 0.3; cursor: default; }
+
+.like-badges {
+  display: flex;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+}
+.like-badge {
+  font-size: 0.68rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+
+.replies-container {
+  margin-top: 0.5rem;
+  border-top: 1px dashed var(--border);
+  padding-top: 0.25rem;
+}
+
+/* ── SCOREBOARD ───────────────────────────────────────────── */
+#scoreboard-panel {
+  display: none;
+  padding: 1.5rem 1rem;
+}
+.score-title {
+  font-family: 'Cinzel', serif;
+  font-size: 1.1rem;
+  color: var(--gold);
+  margin-bottom: 1.5rem;
+  text-align: center;
+  letter-spacing: 1px;
+}
+.score-row {
+  margin-bottom: 1.5rem;
+}
+.score-row-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.4rem;
+}
+.score-bando-name {
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+.score-pts {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.score-bar-bg {
+  height: 12px;
+  background: rgba(255,255,255,0.07);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.score-bar-fill {
+  height: 100%;
+  border-radius: 6px;
+  transition: width 0.6s ease;
+  width: 0%;
+}
+.score-note {
+  margin-top: 1.5rem;
+  padding: 0.75rem;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-family: 'IM Fell English', serif;
+  font-style: italic;
+  text-align: center;
+}
+
+/* ── MOBILE ───────────────────────────────────────────────── */
+@media (max-width: 480px) {
+  .login-logo h1 { font-size: 1.7rem; }
+  #login-box { padding: 1.75rem; }
+  .post-role-badge { display: none; }
+}
+</style>
+</head>
+<body>
+
+<!-- ═══ LOGIN ════════════════════════════════════════════════ -->
+<div id="login-screen">
+  <div id="login-box">
+    <div class="login-logo">
+      <span class="lightning">⚡</span>
+      <h1>WizardNet</h1>
+      <p class="subtitle">La red social del Mundo Mágico</p>
+    </div>
+
+    <div class="login-field">
+      <label>⚗️ Tu nombre mágico</label>
+      <input id="inp-name" type="text" placeholder="Ej: Hermione Granger" maxlength="30"
+        onkeydown="if(event.key==='Enter') doLogin()">
+    </div>
+
+    <div class="login-field">
+      <label>🎭 Tu rol en el Consejo</label>
+      <select id="inp-role">
+        <option value="">— Selecciona tu rol —</option>
+        <option value="politico">🧙‍♂️ Político Mago</option>
+        <option value="muggle">📋 Representante Muggle</option>
+        <option value="influencer">✨ Influencer Mágico</option>
+        <option value="usuario">🧑 Usuario</option>
+      </select>
+    </div>
+
+    <div class="login-field">
+      <label>⚔️ Tu posición frente a la ley</label>
+      <select id="inp-bando">
+        <option value="">— Selecciona tu bando —</option>
+        <option value="pro">⚡ Pro-Regulación</option>
+        <option value="anti">🔥 Anti-Regulación</option>
+        <option value="indeciso">🌀 Indeciso/a</option>
+      </select>
+    </div>
+
+    <button class="login-btn" onclick="doLogin()">✦ Acceder a la WizardNet ✦</button>
+  </div>
+</div>
+
+<!-- ═══ APP ══════════════════════════════════════════════════ -->
+<div id="app">
+
+  <header class="app-header">
+    <span class="header-lightning">⚡</span>
+    <span class="header-logo">WizardNet</span>
+    <div class="user-info">
+      <span id="user-label"></span>
+      <span id="user-bando-badge"></span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="feed" onclick="switchTab('feed')">📜 HILO MÁGICO</button>
+    <button class="tab-btn" data-tab="score" onclick="switchTab('score')">⚖️ MARCADOR</button>
+  </nav>
+
+  <!-- Compose -->
+  <div class="compose-area">
+    <div id="reply-banner">
+      <span>↩ Respondiendo a</span>
+      <span id="reply-target"></span>
+      <button id="cancel-reply" onclick="cancelReply()">✕</button>
+    </div>
+    <div class="compose-inner">
+      <textarea id="post-input" placeholder="¿Qué piensas sobre la ley mágica...? (Ctrl+Enter para publicar)"
+        maxlength="280" oninput="updateCharCount()" onkeydown="handlePostKey(event)"></textarea>
+    </div>
+    <div class="compose-actions">
+      <span id="char-count">280</span>
+      <button class="post-btn" onclick="submitPost()">⚡ Publicar</button>
+    </div>
+  </div>
+
+  <!-- Feed -->
+  <div id="feed">
+    <div class="empty-feed">✨ Conectando con el Mundo Mágico...</div>
+  </div>
+
+  <!-- Scoreboard -->
+  <div id="scoreboard-panel">
+    <div class="score-title">⚖️ ESTADO DE LA VOTACIÓN DEL C.M.M.</div>
+
+    <div class="score-row">
+      <div class="score-row-label">
+        <span class="score-bando-name" style="color:var(--pro)">⚡ Pro-Regulación</span>
+        <span class="score-pts" id="score-pro">0 pts</span>
+      </div>
+      <div class="score-bar-bg">
+        <div class="score-bar-fill" id="bar-pro" style="background: var(--pro);"></div>
+      </div>
+    </div>
+
+    <div class="score-row">
+      <div class="score-row-label">
+        <span class="score-bando-name" style="color:var(--anti)">🔥 Anti-Regulación</span>
+        <span class="score-pts" id="score-anti">0 pts</span>
+      </div>
+      <div class="score-bar-bg">
+        <div class="score-bar-fill" id="bar-anti" style="background: var(--anti);"></div>
+      </div>
+    </div>
+
+    <div class="score-row">
+      <div class="score-row-label">
+        <span class="score-bando-name" style="color:var(--indeciso)">🌀 Indeciso/a</span>
+        <span class="score-pts" id="score-indeciso">0 pts</span>
+      </div>
+      <div class="score-bar-bg">
+        <div class="score-bar-fill" id="bar-indeciso" style="background: var(--indeciso);"></div>
+      </div>
+    </div>
+
+    <div class="score-note">
+      Los puntos se calculan por: 1 ❤️ = 1 punto · 1 🔁 = 2 puntos<br>
+      El Consejo observa. La decisión es inminente.
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
